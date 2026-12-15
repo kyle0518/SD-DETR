@@ -9,7 +9,7 @@ This repository includes the modified [MMDetection](https://github.com/open-mmla
 Use an isolated **Python 3.10** environment. The CPU instructions target Linux x86-64 and require Git, GCC, Python headers and an OpenCV-compatible system library such as Ubuntu's `libgl1`. Run the examples in Bash from the repository root.
 
 ```sh
-git clone https://github.com/kyle0518/SD-DERT.git sd-detr
+git clone https://github.com/kyle0518/SD-DETR.git sd-detr
 cd sd-detr
 python3.10 -m venv .venv
 source .venv/bin/activate
