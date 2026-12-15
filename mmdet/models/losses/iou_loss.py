@@ -302,55 +302,41 @@ def eiou_loss(pred: Tensor,
         ious - 0.5 * smooth_point)
     return loss
 
+
 @weighted_loss
 def wasserstein_loss(pred, target, eps=1e-7, mode='exp', gamma=1, constant=12.8):
-    r"""`Implementation of paper `Enhancing Geometric Factors into
-    Model Learning and Inference for Object Detection and Instance
-    Segmentation <https://arxiv.org/abs/2005.03572>`_.
+    """Gaussian Wasserstein distance between aligned (x1, y1, x2, y2) boxes.
 
-    Code is modified from https://github.com/Zzh-tju/CIoU.
-
-    Args:
-        pred (Tensor): Predicted bboxes of format (x1, y1, x2, y2),
-            shape (n, 4).
-        target (Tensor): Corresponding gt bboxes, shape (n, 4).
-        eps (float): Eps to avoid log(0).
-    Return:
-        Tensor: Loss tensor.
+    The exponential mode is the normalized loss from
+    https://arxiv.org/abs/2110.13389. Keep the original epsilon inside W².
     """
-    center1 = (pred[:, :2] + pred[:, 2:]) / 2
-    center2 = (target[:, :2] + target[:, 2:]) / 2
+    if eps <= 0:
+        raise ValueError('eps must be positive')
+    if mode == 'exp' and constant <= 0:
+        raise ValueError('constant must be positive')
+    if mode == 'norm_sqrt' and gamma <= 0:
+        raise ValueError('gamma must be positive')
 
-    whs = center1[:, :2] - center2[:, :2]
-
-    center_distance = whs[:, 0] * whs[:, 0] + whs[:, 1] * whs[:, 1] + eps #
-
-    w1 = pred[:, 2] - pred[:, 0]  + eps
-    h1 = pred[:, 3] - pred[:, 1]  + eps
-    w2 = target[:, 2] - target[:, 0]  + eps
-    h2 = target[:, 3] - target[:, 1]  + eps
-
-    wh_distance = ((w1 - w2) ** 2 + (h1 - h2) ** 2) / 4
-
-    wasserstein_2 = center_distance + wh_distance
-
+    # Pixel offsets over 255 can overflow when squared in fp16.
+    if pred.dtype in (torch.float16, torch.bfloat16):
+        pred = pred.float()
+    if target.dtype in (torch.float16, torch.bfloat16):
+        target = target.float()
+    # For each axis, dm=(dx1+dx2)/2 and dr=(dx2-dx1)/2, so
+    # dm² + dr² = (dx1² + dx2²)/2 for the center and half-size terms.
+    distance_sq = 0.5 * (pred - target).square().sum(dim=-1) + eps
     if mode == 'exp':
-        normalized_wasserstein = torch.exp(-torch.sqrt(wasserstein_2)/constant)
-        wloss = 1 - normalized_wasserstein
-    
+        return -torch.expm1(-distance_sq.sqrt() / constant)
     if mode == 'sqrt':
-        wloss = torch.sqrt(wasserstein_2)
-    
+        return distance_sq.sqrt()
     if mode == 'log':
-        wloss = torch.log(wasserstein_2 + 1)
-
+        return torch.log1p(distance_sq)
     if mode == 'norm_sqrt':
-        wloss = 1 - 1 / (gamma + torch.sqrt(wasserstein_2))
-
+        return 1 - 1 / (gamma + distance_sq.sqrt())
     if mode == 'w2':
-        wloss = wasserstein_2
+        return distance_sq
+    raise ValueError(f'Unsupported Wasserstein loss mode: {mode}')
 
-    return wloss
 
 @MODELS.register_module()
 class IoULoss(nn.Module):
@@ -792,10 +778,17 @@ class EIoULoss(nn.Module):
             **kwargs)
         return loss
 
+
 @MODELS.register_module()
 class WassersteinLoss(nn.Module):
 
-    def __init__(self, eps=1e-6, reduction='mean', loss_weight=1.0, mode='exp', gamma=2, constant=12.8):
+    def __init__(self,
+                 eps=1e-6,
+                 reduction='mean',
+                 loss_weight=1.0,
+                 mode='exp',
+                 gamma=2,
+                 constant=12.8):
         super(WassersteinLoss, self).__init__()
         self.eps = eps
         self.reduction = reduction
@@ -811,17 +804,20 @@ class WassersteinLoss(nn.Module):
                 avg_factor=None,
                 reduction_override=None,
                 **kwargs):
-        if weight is not None and not torch.any(weight > 0):
-            return (pred * weight).sum()  # 0
-        assert reduction_override in (None, 'none', 'mean', 'sum')
-        reduction = (
-            reduction_override if reduction_override else self.reduction)
-        if weight is not None and weight.dim() > 1:
-            # TODO: remove this in the future
-            # reduce the weight of shape (n, 4) to (n,) to match the
-            # giou_loss of shape (n,)
-            assert weight.shape == pred.shape
-            weight = weight.mean(-1)
+        reduction = reduction_override or self.reduction
+        if reduction not in ('none', 'mean', 'sum'):
+            raise ValueError(f'Unsupported reduction: {reduction}')
+        if pred.shape != target.shape or pred.ndim != 2 or pred.size(1) != 4:
+            raise ValueError('pred and target must have matching (N, 4) shapes')
+        if weight is not None:
+            if weight.shape == pred.shape:
+                weight = weight.mean(-1)
+            elif weight.shape != pred.shape[:1]:
+                raise ValueError('weight must have shape (N,) or (N, 4)')
+        # Keep the graph connected and preserve the per-box shape. Avoid
+        # synchronizing CUDA to test the values of a non-empty weight tensor.
+        if not pred.numel():
+            return pred.sum(-1) if reduction == 'none' else pred.sum()
         loss = self.loss_weight * wasserstein_loss(
             pred,
             target,

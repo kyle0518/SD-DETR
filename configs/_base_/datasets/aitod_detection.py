@@ -1,74 +1,53 @@
-# ---
-# jupyter:
-#   jupytext:
-#     text_representation:
-#       extension: .py
-#       format_name: light
-#       format_version: '1.5'
-#       jupytext_version: 1.14.4
-#   kernelspec:
-#     display_name: Python 3 (ipykernel)
-#     language: python
-#     name: python3
-# ---
+# AI-TOD v1. The v2 configuration overrides only the annotation files.
+# Explicitly select classic MMEngine config syntax even in relocatable venvs.
+_base_ = []
+import os  # noqa: E402
 
-# +
 dataset_type = 'AITODDataset'
-data_root = '/home/u2339555/AITOD/aitod/'
+data_root = os.path.join(
+    os.path.expanduser(os.getenv('AITOD_DATA_ROOT') or 'data/aitod'), '')
 
-# img_norm_cfg = dict(mean=[123.675, 116.28, 103.53], std=[58.395, 57.12, 57.375], to_rgb=True)
+# Some releases store both splits in trainval/. Never mix their annotations.
+train_dir = 'train/'
+val_dir = 'val/'
+if os.path.isdir(os.path.join(data_root, 'trainval')):
+    if not os.path.isdir(os.path.join(data_root, 'train')):
+        train_dir = 'trainval/'
+    if not os.path.isdir(os.path.join(data_root, 'val')):
+        val_dir = 'trainval/'
+
+
+# Preserve existing filenames when both layouts are present. The official
+# archives use version suffixes. Never substitute a v1 split for v2.
+def _annotation(version, split):
+    prefix = 'aitod' if version == 1 else 'aitodv2'
+    legacy = f'annotations/{prefix}_{split}.json'
+    archive = f'annotations/aitod_{split}_v{version}.json'
+    if (not os.path.isfile(os.path.join(data_root, legacy))
+            and os.path.isfile(os.path.join(data_root, archive))):
+        return archive
+    return legacy
+
+
+v1_annotations = {s: _annotation(1, s) for s in ('train', 'val', 'test')}
+v2_annotations = {s: _annotation(2, s) for s in ('train', 'val', 'test')}
+
 train_pipeline = [
     dict(type='LoadImageFromFile'),
     dict(type='LoadAnnotations', with_bbox=True),
-    # dict(type='Resize', img_scale=(800, 800), keep_ratio=True),
     dict(type='Resize', scale=(800, 800), keep_ratio=True),
-    # dict(type='RandomFlip', flip_ratio=0.5),
     dict(type='RandomFlip', prob=0.5),
-    # dict(type='Normalize', **img_norm_cfg),
-    # dict(type='Pad', size_divisor=32),
-    # dict(type='DefaultFormatBundle'),
-    # dict(type='Collect', keys=['img', 'gt_bboxes', 'gt_labels']),
     dict(type='PackDetInputs')
 ]
 test_pipeline = [
     dict(type='LoadImageFromFile'),
-#     dict(
-#         type='MultiScaleFlipAug',
-#         img_scale=(800, 800),
-#         flip=False,
-#         transforms=[
-#             dict(type='Resize', keep_ratio=True),
-#             dict(type='RandomFlip'),
-#             dict(type='Normalize', **img_norm_cfg),
-#             dict(type='Pad', size_divisor=32),
-#             dict(type='ImageToTensor', keys=['img']),
-#             dict(type='Collect', keys=['img']),
-#         ])
     dict(type='Resize', scale=(800, 800), keep_ratio=True),
     dict(
         type='PackDetInputs',
-        meta_keys=('img_id', 'img_path', 'ori_shape', 'img_shape','scale_factor')
-    )
+        meta_keys=('img_id', 'img_path', 'ori_shape', 'img_shape',
+                   'scale_factor'))
 ]
 
-# data = dict(
-#     samples_per_gpu=2,
-#     workers_per_gpu=2,
-#     train=dict(
-#         type=dataset_type,
-#         ann_file=data_root + 'annotations/aitod_train.json',
-#         img_prefix=data_root + 'train/',
-#         pipeline=train_pipeline),
-#     val=dict(
-#         type=dataset_type,
-#         ann_file=data_root + 'annotations/aitod_val.json',
-#         img_prefix=data_root + 'val/',
-#         pipeline=test_pipeline),
-#     test=dict(
-#         type=dataset_type,
-#         ann_file=data_root + 'annotations/aitod_test.json',
-#         img_prefix=data_root + 'test/',
-#         pipeline=test_pipeline))
 train_dataloader = dict(
     batch_size=2,
     num_workers=2,
@@ -78,8 +57,8 @@ train_dataloader = dict(
     dataset=dict(
         type=dataset_type,
         data_root=data_root,
-        ann_file='annotations/aitod_train.json',
-        data_prefix=dict(img='train/'),
+        ann_file=v1_annotations['train'],
+        data_prefix=dict(img=train_dir),
         filter_cfg=dict(filter_empty_gt=True, min_size=32),
         pipeline=train_pipeline))
 val_dataloader = dict(
@@ -91,8 +70,8 @@ val_dataloader = dict(
     dataset=dict(
         type=dataset_type,
         data_root=data_root,
-        ann_file='annotations/aitod_val.json',
-        data_prefix=dict(img='val/'),
+        ann_file=v1_annotations['val'],
+        data_prefix=dict(img=val_dir),
         test_mode=True,
         pipeline=test_pipeline))
 test_dataloader = dict(
@@ -104,18 +83,19 @@ test_dataloader = dict(
     dataset=dict(
         type=dataset_type,
         data_root=data_root,
-        ann_file='annotations/aitod_test.json',
+        ann_file=v1_annotations['test'],
         data_prefix=dict(img='test/'),
         test_mode=True,
         pipeline=test_pipeline))
-# evaluation = dict(interval=12, metric='bbox')
 val_evaluator = dict(
     type='AITODMetric',
-    ann_file=data_root + 'annotations/aitod_val.json',
+    ann_file=data_root + v1_annotations['val'],
+    proposal_nums=(100, 300, 1500),
     metric=['bbox'],
     format_only=False)
 test_evaluator = dict(
     type='AITODMetric',
-    ann_file=data_root + 'annotations/aitod_test.json',
+    ann_file=data_root + v1_annotations['test'],
+    proposal_nums=(100, 300, 1500),
     metric=['bbox'],
     format_only=False)

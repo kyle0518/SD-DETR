@@ -1,240 +1,177 @@
-from aitodpycocotools.cocoeval import COCOeval
-from .coco_metric import CocoMetric
-
-import datetime
-import itertools
 import os.path as osp
 import tempfile
 from collections import OrderedDict
-from typing import Dict, List, Optional, Sequence, Union
+from contextlib import nullcontext
+from typing import Dict
 
 import numpy as np
-import torch
-from mmengine.evaluator import BaseMetric
-from mmengine.fileio import dump, get_local_path, load
+from aitodpycocotools.cocoeval import COCOeval
+from mmengine.fileio import load
 from mmengine.logging import MMLogger
 from terminaltables import AsciiTable
 
+from mmdet.datasets.api_wrappers import COCO
 from mmdet.registry import METRICS
-from mmdet.structures.mask import encode_mask_results
-from ..functional import eval_recalls
+from .coco_metric import CocoMetric
+
 
 @METRICS.register_module()
 class AITODMetric(CocoMetric):
-    
+    """AI-TOD's four size ranges and oLRP with MMDetection's COCO interface."""
+
+    def __init__(self, *args, with_lrp=True, classwise_lrp=False, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.with_lrp = with_lrp
+        self.classwise_lrp = classwise_lrp and with_lrp
+        if isinstance(self.metric_items, str):
+            self.metric_items = [self.metric_items]
+        if self.outfile_prefix == '':
+            raise ValueError('outfile_prefix cannot be empty')
+
     def compute_metrics(self, results: list) -> Dict[str, float]:
-        """Compute the metrics from processed results.
+        if not results:
+            raise ValueError('AI-TOD evaluation needs at least one image')
+        # Keep exported JSON when the caller requested an output prefix.
+        directory = (tempfile.TemporaryDirectory() if self.outfile_prefix is None
+                     else nullcontext())
+        with directory as tmp:
+            prefix = self.outfile_prefix or osp.join(tmp, 'results')
+            return self._evaluate(results, prefix)
 
-        Args:
-            results (list): The processed results of each batch.
-
-        Returns:
-            Dict[str, float]: The computed metrics. The keys are the names of
-            the metrics, and the values are corresponding results.
-        """
-        logger: MMLogger = MMLogger.get_current_instance()
-
-        # split gt and prediction list
+    def _evaluate(self, results, prefix):
+        logger = MMLogger.get_current_instance()
         gts, preds = zip(*results)
-
-        tmp_dir = None
-        if self.outfile_prefix is None:
-            tmp_dir = tempfile.TemporaryDirectory()
-            outfile_prefix = osp.join(tmp_dir.name, 'results')
-        else:
-            outfile_prefix = self.outfile_prefix
-
         if self._coco_api is None:
-            # use converted gt json file to initialize coco api
-            logger.info('Converting ground truth to coco format...')
-            coco_json_path = self.gt_to_coco_json(
-                gt_dicts=gts, outfile_prefix=outfile_prefix)
-            self._coco_api = COCO(coco_json_path)
-
-        # handle lazy init
+            path = self.gt_to_coco_json(gt_dicts=gts, outfile_prefix=prefix)
+            self._coco_api = COCO(path)
         if self.cat_ids is None:
             self.cat_ids = self._coco_api.get_cat_ids(
                 cat_names=self.dataset_meta['classes'])
         if self.img_ids is None:
             self.img_ids = self._coco_api.get_img_ids()
 
-        # convert predictions to coco format and dump to json file
-        result_files = self.results2json(preds, outfile_prefix)
-
-        eval_results = OrderedDict()
+        # At 1,500 queries per image a full evaluation can write millions of
+        # detections. Skip the dump/load cycle unless an export or masks need it.
+        export = self.outfile_prefix is not None or 'segm' in self.metrics
+        result_files = self.results2json(preds, prefix) if export else None
+        output = OrderedDict()
         if self.format_only:
-            logger.info('results are saved in '
-                        f'{osp.dirname(outfile_prefix)}')
-            return eval_results
+            logger.info(f'Results saved to {prefix}.*.json')
+            return output
+
+        thresholds = np.atleast_1d(np.asarray(self.iou_thrs, dtype=float))
+        if (thresholds.ndim != 1 or not thresholds.size
+                or not np.all((thresholds > 0) & (thresholds <= 1))
+                or np.any(np.diff(thresholds) <= 0)):
+            raise ValueError('use increasing IoU thresholds in (0, 1]')
+        if self.with_lrp and thresholds[0] == 1:
+            raise ValueError('oLRP needs a first IoU threshold below 1')
 
         for metric in self.metrics:
-            logger.info(f'Evaluating {metric}...')
-
-            # TODO: May refactor fast_eval_recall to an independent metric?
-            # fast eval recall
             if metric == 'proposal_fast':
                 ar = self.fast_eval_recall(
-                    preds, self.proposal_nums, self.iou_thrs, logger=logger)
-                log_msg = []
-                for i, num in enumerate(self.proposal_nums):
-                    eval_results[f'AR@{num}'] = ar[i]
-                    log_msg.append(f'\nAR@{num}\t{ar[i]:.4f}')
-                log_msg = ''.join(log_msg)
-                logger.info(log_msg)
+                    preds, self.proposal_nums, thresholds, logger=logger)
+                for limit, recall in zip(self.proposal_nums, ar):
+                    output[f'AR@{limit}'] = float(recall)
                 continue
 
-            # evaluate proposal, bbox and segm
-            iou_type = 'bbox' if metric == 'proposal' else metric
-            if metric not in result_files:
+            if result_files is not None and metric not in result_files:
                 raise KeyError(f'{metric} is not in results')
-            try:
-                predictions = load(result_files[metric])
-                if iou_type == 'segm':
-                    # Refer to https://github.com/cocodataset/cocoapi/blob/master/PythonAPI/pycocotools/coco.py#L331  # noqa
-                    # When evaluating mask AP, if the results contain bbox,
-                    # cocoapi will use the box area instead of the mask area
-                    # for calculating the instance area. Though the overall AP
-                    # is not affected, this leads to different
-                    # small/medium/large mask AP results.
-                    for x in predictions:
-                        x.pop('bbox')
-                coco_dt = self._coco_api.loadRes(predictions)
-
-            except IndexError:
-                logger.error(
-                    'The testing results of the whole dataset is empty.')
-                break
-
-            coco_eval = COCOeval(self._coco_api, coco_dt, iou_type)
-
-            coco_eval.params.catIds = self.cat_ids
-            coco_eval.params.imgIds = self.img_ids
-            coco_eval.params.maxDets = list(self.proposal_nums)
-            coco_eval.params.iouThrs = self.iou_thrs
-
-            # mapping of cocoEval.stats
-            coco_metric_names = {
-                'mAP': 0,
-                'mAP_25': 1,
-                'mAP_50': 2,
-                'mAP_75': 3,
-                'mAP_vt': 4,
-                'mAP_t': 5,
-                'mAP_s': 6,
-                'mAP_m': 7,
-                'AR@100': 8,
-                'AR@300': 9,
-                'AR@1500': 10,
-                'AR_vt@1500': 11,
-                'AR_t@1500': 12,
-                'AR_s@1500': 13,
-                'AR_m@1500': 14,
-                'oLRP': 15,
-                'oLRP_Localisation': 16,
-                'oLRP_false_positive': 17,
-                'oLRP_false_negative': 18
-            }
-            metric_items = self.metric_items
-            if metric_items is not None:
-                for metric_item in metric_items:
-                    if metric_item not in coco_metric_names:
-                        raise KeyError(
-                            f'metric item "{metric_item}" is not supported')
-
-            if metric == 'proposal':
-                coco_eval.params.useCats = 0
-                coco_eval.evaluate()
-                coco_eval.accumulate()
-                coco_eval.summarize()
-                if metric_items is None:
-                    metric_items = [
-                        'AR@100', 'AR@300', 'AR@1000', 'AR_s@1000',
-                        'AR_m@1000', 'AR_l@1000'
-                    ]
-
-                for item in metric_items:
-                    val = float(
-                        f'{coco_eval.stats[coco_metric_names[item]]:.3f}')
-                    eval_results[item] = val
+            if (len(self.proposal_nums) != 3
+                    or sorted(set(self.proposal_nums)) != self.proposal_nums
+                    or self.proposal_nums[0] <= 0):
+                raise ValueError(
+                    'AI-TOD requires three increasing positive proposal limits')
+            if result_files is None:
+                predictions = [
+                    dict(image_id=p['img_id'], bbox=self.xyxy2xywh(box),
+                         score=float(score), category_id=self.cat_ids[label])
+                    for p in preds
+                    for box, score, label in zip(p['bboxes'], p['scores'],
+                                                 p['labels'])
+                ]
             else:
-                coco_eval.evaluate()
-                coco_eval.accumulate()
-                coco_eval.summarize()
-                if self.classwise:  # Compute per-category AP
-                    # Compute per-category AP
-                    # from https://github.com/facebookresearch/detectron2/
-                    precisions = coco_eval.eval['precision']
-                    # precision: (iou, recall, cls, area range, max dets)
-                    assert len(self.cat_ids) == precisions.shape[2]
+                predictions = load(result_files[metric])
+            if metric == 'segm':
+                for prediction in predictions:
+                    # Mask evaluation must use mask area, not bounding box area.
+                    prediction.pop('bbox', None)
+            if predictions:
+                detections = self._coco_api.loadRes(predictions)
+            else:
+                # pycocotools.loadRes reads predictions[0]. An empty set of
+                # predictions still has well-defined recall on annotated data.
+                detections = COCO()
+                detections.dataset = dict(
+                    images=self._coco_api.dataset['images'],
+                    categories=self._coco_api.dataset['categories'],
+                    annotations=[])
+                detections.createIndex()
 
-                    results_per_category = []
-                    for idx, cat_id in enumerate(self.cat_ids):
-                        t = []
-                        # area range index 0: all area ranges
-                        # max dets index -1: typically 100 per image
-                        nm = self._coco_api.loadCats(cat_id)[0]
-                        precision = precisions[:, :, idx, 0, -1]
-                        precision = precision[precision > -1]
-                        if precision.size:
-                            ap = np.mean(precision)
-                        else:
-                            ap = float('nan')
-                        t.append(f'{nm["name"]}')
-                        t.append(f'{round(ap, 3)}')
-                        eval_results[f'{nm["name"]}_precision'] = round(ap, 3)
+            proposal = metric == 'proposal'
+            evaluator = COCOeval(self._coco_api, detections,
+                                 'bbox' if proposal else metric)
+            evaluator.params.catIds = self.cat_ids
+            evaluator.params.imgIds = self.img_ids
+            evaluator.params.maxDets = list(self.proposal_nums)
+            evaluator.params.iouThrs = thresholds
+            evaluator.params.useCats = int(not proposal)
+            evaluator.evaluate()
+            evaluator.accumulate(with_lrp=self.with_lrp)
+            evaluator.summarize()
 
-                        # indexes of IoU  @50 and @75
-                        for iou in [0, 5]:
-                            precision = precisions[iou, :, idx, 0, -1]
-                            precision = precision[precision > -1]
-                            if precision.size:
-                                ap = np.mean(precision)
-                            else:
-                                ap = float('nan')
-                            t.append(f'{round(ap, 3)}')
+            # The AI-TOD evaluator returns 19 statistics. Recall labels must
+            # reflect the *configured* limits, not COCO's default 1,000.
+            cap = self.proposal_nums[-1]
+            ap = ['mAP', 'mAP_25', 'mAP_50', 'mAP_75', 'mAP_vt', 'mAP_t',
+                  'mAP_s', 'mAP_m']
+            ar = [f'AR@{n}' for n in self.proposal_nums]
+            ar += [f'AR_{size}@{cap}' for size in ('vt', 't', 's', 'm')]
+            lrp = ['oLRP', 'oLRP_Localisation', 'oLRP_false_positive',
+                   'oLRP_false_negative']
+            names = ap + ar + lrp
+            if self.metric_items is not None:
+                items = self.metric_items
+            elif proposal:
+                items = ar
+            else:
+                # Default thresholds start at 0.50; do not report AP@0.25.
+                items = [ap[0], *ap[2:], *lrp]
 
-                        # indexes of area of small, median and large
-                        for area in [1, 2, 3]:
-                            precision = precisions[:, :, idx, area, -1]
-                            precision = precision[precision > -1]
-                            if precision.size:
-                                ap = np.mean(precision)
-                            else:
-                                ap = float('nan')
-                            t.append(f'{round(ap, 3)}')
-                        results_per_category.append(tuple(t))
+            for item in items:
+                if item not in names:
+                    raise KeyError(f'Unknown AI-TOD metric: {item}')
+                key = item if proposal else f'{metric}_{item}'
+                output[key] = float(f'{evaluator.stats[names.index(item)]:.3f}')
 
-                    num_columns = len(results_per_category[0])
-                    results_flatten = list(
-                        itertools.chain(*results_per_category))
-                    headers = [
-                        'category', 'mAP', 'mAP_50', 'mAP_75', 'mAP_s',
-                        'mAP_m', 'mAP_l'
-                    ]
-                    results_2d = itertools.zip_longest(*[
-                        results_flatten[i::num_columns]
-                        for i in range(num_columns)
-                    ])
-                    table_data = [headers]
-                    table_data += [result for result in results_2d]
-                    table = AsciiTable(table_data)
-                    logger.info('\n' + table.table)
+            if self.classwise_lrp and not proposal:
+                for category, values in zip(evaluator.params.catIds,
+                                            evaluator.eval['olrp']):
+                    name = self._coco_api.loadCats([category])[0]['name']
+                    output[f'{name}_oLRP'] = round(float(values[0, -1]), 3)
+            if self.classwise and not proposal:
+                self._classwise(evaluator, output, logger)
+        return output
 
-                if metric_items is None:
-                    metric_items = [
-                        'mAP', 'mAP_50', 'mAP_75', 'mAP_vt', 'mAP_t', 'mAP_s', 'mAP_m', 'oLRP', 'oLRP_Localisation', 'oLRP_false_positive', 'oLRP_false_negative'
-                    ]
+    def _classwise(self, evaluator, output, logger):
+        # precision shape: IoU, recall, category, area range, detection limit.
+        precisions = evaluator.eval['precision']
+        rows = [['category', 'mAP', 'mAP_50', 'mAP_75', 'mAP_vt', 'mAP_t',
+                 'mAP_s', 'mAP_m']]
 
-                for metric_item in metric_items:
-                    key = f'{metric}_{metric_item}'
-                    val = coco_eval.stats[coco_metric_names[metric_item]]
-                    eval_results[key] = float(f'{round(val, 3)}')
+        def average(values):
+            valid = values[values > -1]
+            return round(float(valid.mean()), 3) if valid.size else float('nan')
 
-                ap = coco_eval.stats[:6]
-                logger.info(f'{metric}_mAP_copypaste: {ap[0]:.3f} '
-                            f'{ap[1]:.3f} {ap[2]:.3f} {ap[3]:.3f} '
-                            f'{ap[4]:.3f} {ap[5]:.3f}')
-
-        if tmp_dir is not None:
-            tmp_dir.cleanup()
-        return eval_results
+        for i, cat_id in enumerate(evaluator.params.catIds):
+            name = self._coco_api.loadCats([cat_id])[0]['name']
+            scores = precisions[:, :, i, :, -1]
+            overall = average(scores[:, :, 0])
+            output[f'{name}_precision'] = overall
+            iou_results = [
+                average(scores[np.isclose(evaluator.params.iouThrs, t), :, 0])
+                for t in (0.5, 0.75)
+            ]
+            sizes = [average(scores[:, :, a]) for a in range(1, 5)]
+            rows.append([name, overall, *iou_results, *sizes])
+        logger.info('\n' + AsciiTable(rows).table)

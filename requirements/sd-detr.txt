@@ -1,0 +1,12 @@
+# Linux x86-64, CPython 3.10. Install the matching torch/MMCV pair separately.
+# The AI-TOD evaluator uses the np.float alias removed in NumPy 1.24.
+-r runtime.txt
+numpy==1.23.5
+scipy==1.10.1
+matplotlib==3.7.5
+opencv-python==4.8.1.78
+pycocotools==2.0.11
+mmengine==0.10.7
+Cython==0.29.37
+setuptools==75.9.1
+wheel

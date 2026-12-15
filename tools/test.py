@@ -22,6 +22,9 @@ def parse_args():
     parser.add_argument('config', help='test config file path')
     parser.add_argument('checkpoint', help='checkpoint file')
     parser.add_argument(
+        '--split', choices=('test', 'val'), default='test',
+        help='use the validation data and metric when test labels are private')
+    parser.add_argument(
         '--work-dir',
         help='the directory to save the file containing evaluation metrics')
     parser.add_argument(
@@ -73,6 +76,12 @@ def main():
     # load config
     cfg = Config.fromfile(args.config)
     cfg.launcher = args.launcher
+    if args.split == 'val':
+        # Select both halves before applying test_* overrides (e.g. exports).
+        if not cfg.get('val_dataloader') or not cfg.get('val_evaluator'):
+            raise ValueError('--split val requires validation data and metrics')
+        cfg.test_dataloader = deepcopy(cfg.val_dataloader)
+        cfg.test_evaluator = deepcopy(cfg.val_evaluator)
     if args.cfg_options is not None:
         cfg.merge_from_dict(args.cfg_options)
 
